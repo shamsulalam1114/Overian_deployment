@@ -1,4 +1,6 @@
 import os
+import tempfile
+import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -90,6 +92,26 @@ class HybridAttnModel(nn.Module):
 _LOCAL_WEIGHTS_NAME = "best_model_fold5.pth"
 
 
+@st.cache_resource(show_spinner=False)
+def _get_download_lock() -> threading.Lock:
+    """Process-wide lock shared across Streamlit sessions and reruns."""
+    return threading.Lock()
+
+
+def _weights_cache_dir() -> Path:
+    candidates = [
+        Path.home() / ".cache" / "ovapredict",
+        Path(tempfile.gettempdir()) / "ovapredict",
+    ]
+    for directory in candidates:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
+        except OSError:
+            continue
+    raise OSError("Unable to create a writable cache directory for model weights.")
+
+
 def _model_url_from_env_or_secrets() -> str:
     for key in ("MODEL_URL", "OVAPREDICT_MODEL_URL"):
         v = (os.environ.get(key) or "").strip()
@@ -123,29 +145,75 @@ def _download_headers(url: str):
     return h
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as out:
+            tmp_path = Path(out.name)
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _is_valid_cached_weights(cached: Path, meta: Path, url: str) -> bool:
+    try:
+        if not (cached.exists() and cached.stat().st_size > 4096 and meta.exists()):
+            return False
+        return meta.read_text(encoding="utf-8").strip() == url
+    except OSError:
+        return False
+
+
 def _download_weights_to(url: str, dest: Path, meta: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    if tmp.exists():
-        tmp.unlink(missing_ok=True)
     req = urllib.request.Request(url, headers=_download_headers(url))
+    tmp_path = None
     try:
         with urllib.request.urlopen(req, timeout=1200) as resp:
-            with open(tmp, "wb") as out:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=dest.parent,
+                prefix=f".{dest.name}.",
+                suffix=".part",
+                delete=False,
+            ) as out:
+                tmp_path = Path(out.name)
+                bytes_written = 0
                 while True:
                     chunk = resp.read(8 * 1024 * 1024)
                     if not chunk:
                         break
                     out.write(chunk)
-        tmp.replace(dest)
-        meta.write_text(url, encoding="utf-8")
+                    bytes_written += len(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+        if bytes_written <= 4096:
+            raise ValueError(
+                f"Downloaded checkpoint is unexpectedly small ({bytes_written} bytes). "
+                "Verify that MODEL_URL points directly to the .pth file."
+            )
+        os.replace(tmp_path, dest)
+        _atomic_write_text(meta, url)
     except Exception:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
-def resolve_model_weights_path() -> str:
+def resolve_model_weights_path(url: str = "", local_path: str = "") -> str:
     """
     Local: `best_model_fold5.pth` next to this file (dev / small deploy).
 
@@ -153,65 +221,51 @@ def resolve_model_weights_path() -> str:
     to a direct HTTPS link (e.g. Hugging Face `resolve/main/...` URL). Weights are
     cached under ``~/.cache/ovapredict/`` on the host.
     """
-    app_dir = Path(__file__).resolve().parent
-    local = app_dir / _LOCAL_WEIGHTS_NAME
-    url = _model_url_from_env_or_secrets()
+    if not url:
+        url = _model_url_from_env_or_secrets()
+    local = Path(local_path) if local_path else (Path(__file__).resolve().parent / _LOCAL_WEIGHTS_NAME)
 
     if url:
         parsed = urllib.parse.urlparse(url)
         fname = os.path.basename(parsed.path) or _LOCAL_WEIGHTS_NAME
         if not fname.endswith(".pth"):
             fname = _LOCAL_WEIGHTS_NAME
-        cache_dir = Path.home() / ".cache" / "ovapredict"
+        cache_dir = _weights_cache_dir()
         cached = cache_dir / fname
         meta = cache_dir / (fname + ".source_url")
 
-        need = True
-        if cached.exists() and cached.stat().st_size > 4096 and meta.exists():
-            try:
-                need = meta.read_text(encoding="utf-8").strip() != url
-            except OSError:
-                need = True
-        if need:
-            with st.spinner(
-                "Downloading model weights (large file — first run only; cached after that)…"
-            ):
+        if _is_valid_cached_weights(cached, meta, url):
+            return str(cached)
+
+        with _get_download_lock():
+            if not _is_valid_cached_weights(cached, meta, url):
                 _download_weights_to(url, cached, meta)
         return str(cached)
 
     if local.exists():
         return str(local)
 
-    st.error("**No model checkpoint found.**")
-    st.markdown(
-        f"- Deploy: add **`MODEL_URL`** in [Streamlit Cloud Secrets](https://docs.streamlit.io/streamlit-community-cloud/deploy-your-app/secrets-management) "
-        f" pointing to your `.pth` (HTTPS), **or**\n"
-        f"- Put **`{_LOCAL_WEIGHTS_NAME}`** next to `app.py`.\n\n"
-        "Do **not** commit huge weights to GitHub; use Hugging Face Hub, cloud storage signed URL, or similar."
+    raise FileNotFoundError(
+        f"No model checkpoint found. Set MODEL_URL or place {_LOCAL_WEIGHTS_NAME} next to app.py."
     )
-    st.stop()
 
 
 # =====================================================
 # MODEL LOADING
 # =====================================================
-@st.cache_resource(show_spinner=False)
-def load_model(model_path: str):
+@st.cache_resource(
+    show_spinner="Loading neural network checkpoint (downloads weights on first run; cached after that)…"
+)
+def load_model(url: str, local_path: str):
+    model_path = resolve_model_weights_path(url=url, local_path=local_path)
+    model = HybridAttnModel(num_classes=2)
     try:
-        model = HybridAttnModel(num_classes=2)
-        try:
-            state = torch.load(model_path, map_location="cpu", weights_only=False)
-        except TypeError:
-            state = torch.load(model_path, map_location="cpu")
-        model.load_state_dict(state, strict=False)
-        model.eval()
-        return model
-    except FileNotFoundError:
-        st.error(f"**Fatal Error:** Model file not found at `{model_path}`.")
-        st.stop()
-    except Exception as e:
-        st.error(f"**Fatal Error:** Could not load model — {e}")
-        st.stop()
+        state = torch.load(model_path, map_location="cpu", weights_only=False)
+    except TypeError:
+        state = torch.load(model_path, map_location="cpu")
+    model.load_state_dict(state, strict=False)
+    model.eval()
+    return model
 
 
 # =====================================================
@@ -834,8 +888,24 @@ st.markdown(
 # =====================================================
 # MODEL LOAD
 # =====================================================
-with st.spinner("Loading neural network checkpoint (may take up to ~30 seconds on first run)…"):
-    model = load_model(resolve_model_weights_path())
+_model_url = _model_url_from_env_or_secrets()
+_local_weights = Path(__file__).resolve().parent / _LOCAL_WEIGHTS_NAME
+
+if not _model_url and not _local_weights.exists():
+    st.error("**No model checkpoint found.**")
+    st.markdown(
+        f"- Deploy: add **`MODEL_URL`** in [Streamlit Cloud Secrets](https://docs.streamlit.io/streamlit-community-cloud/deploy-your-app/secrets-management) "
+        f"pointing to your `.pth` (HTTPS), **or**\n"
+        f"- Put **`{_LOCAL_WEIGHTS_NAME}`** next to `app.py`.\n\n"
+        "Do **not** commit huge weights to GitHub; use Hugging Face Hub, cloud storage signed URL, or similar."
+    )
+    st.stop()
+
+try:
+    model = load_model(_model_url, str(_local_weights))
+except Exception as e:
+    st.error(f"**Fatal Error:** Could not load model weights — {e}")
+    st.stop()
 
 
 # =====================================================
