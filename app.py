@@ -90,6 +90,9 @@ class HybridAttnModel(nn.Module):
 # MODEL WEIGHTS (local file OR remote URL for cloud deploy)
 # =====================================================
 _LOCAL_WEIGHTS_NAME = "best_model_fold5.pth"
+_DEFAULT_MODEL_URL = (
+    "https://huggingface.co/shamsulalam1114/ovapredict-weights/resolve/main/best_model_fold5.pth"
+)
 
 
 @st.cache_resource(show_spinner=False)
@@ -120,9 +123,10 @@ def _model_url_from_env_or_secrets() -> str:
     try:
         cfg = getattr(st, "secrets", None)
         if cfg is not None:
-            v = str(cfg.get("MODEL_URL", "") or "").strip()
-            if v:
-                return v
+            for key in ("MODEL_URL", "OVAPREDICT_MODEL_URL"):
+                v = str(cfg.get(key, "") or "").strip()
+                if v:
+                    return v
     except Exception:
         pass
     return ""
@@ -225,6 +229,12 @@ def resolve_model_weights_path(url: str = "", local_path: str = "") -> str:
         url = _model_url_from_env_or_secrets()
     local = Path(local_path) if local_path else (Path(__file__).resolve().parent / _LOCAL_WEIGHTS_NAME)
 
+    if not url and local.exists():
+        return str(local)
+
+    if not url:
+        url = _DEFAULT_MODEL_URL
+
     if url:
         parsed = urllib.parse.urlparse(url)
         fname = os.path.basename(parsed.path) or _LOCAL_WEIGHTS_NAME
@@ -241,9 +251,6 @@ def resolve_model_weights_path(url: str = "", local_path: str = "") -> str:
             if not _is_valid_cached_weights(cached, meta, url):
                 _download_weights_to(url, cached, meta)
         return str(cached)
-
-    if local.exists():
-        return str(local)
 
     raise FileNotFoundError(
         f"No model checkpoint found. Set MODEL_URL or place {_LOCAL_WEIGHTS_NAME} next to app.py."
@@ -888,10 +895,11 @@ st.markdown(
 # =====================================================
 # MODEL LOAD
 # =====================================================
-_model_url = _model_url_from_env_or_secrets()
+_configured_url = _model_url_from_env_or_secrets()
 _local_weights = Path(__file__).resolve().parent / _LOCAL_WEIGHTS_NAME
+_effective_url = _configured_url or ("" if _local_weights.exists() else _DEFAULT_MODEL_URL)
 
-if not _model_url and not _local_weights.exists():
+if not _effective_url and not _local_weights.exists():
     st.error("**No model checkpoint found.**")
     st.markdown(
         f"- Deploy: add **`MODEL_URL`** in [Streamlit Cloud Secrets](https://docs.streamlit.io/streamlit-community-cloud/deploy-your-app/secrets-management) "
@@ -902,7 +910,7 @@ if not _model_url and not _local_weights.exists():
     st.stop()
 
 try:
-    model = load_model(_model_url, str(_local_weights))
+    model = load_model(_effective_url, str(_local_weights))
 except Exception as e:
     st.error(f"**Fatal Error:** Could not load model weights — {e}")
     st.stop()
